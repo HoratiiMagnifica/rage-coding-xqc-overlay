@@ -10,6 +10,8 @@ import sys
 import time
 
 WIDTH, HEIGHT, PIXEL = 31, 25, 4
+SCENE_W, SCENE_H, CHASE_TIME = 91, 29, 3.25
+COLOR_KEY = "#010203"
 SHAPE_BOUNDING, SHAPE_INPUT = 0, 2
 AGENT = re.compile(r"(?<![a-z0-9])(?:codex|chatgpt|claude|opencode|cursor|windsurf|copilot)(?![a-z0-9])",re.I)
 PALETTE = dict(h="#ffd46a", k="#e5a84e", s="#f4bc93", d="#a06c68",
@@ -71,15 +73,44 @@ def draw_cells(t, walking, face, strike, roll):
             for x,y in [(25,4),(24,7),(27,6),(28,8),(28,4),(25,5)]:place(x,y,"l")
     return pixels
 
-def runs(pixels):
+def chase_frame(t, progress, facing, strike, roll):
+    p=clamp(progress,0,1)
+    # The robot gets a head start. xQc accelerates after it, then closes the gap.
+    bot=round(22+55*p+2*math.sin(math.pi*p))
+    runner=round(3+63*p**1.26)
+    bot_y=16-(int(t*13)%2)*2
+    caught=p>=.79
+    jump=math.sin(clamp((p-.79)/.21,0,1)*math.pi)*7
+    if caught: bot_y-=round(jump)
+    yoff=2-(int(t*11)%2) if not caught else -2
+    pixels={(x+runner,y+yoff):k for (x,y),k in draw_cells(t,True,1,0,roll and not caught).items()}
+    def put(x,y,k):
+        if 0<=x<SCENE_W and 0<=y<SCENE_H:pixels[x,y]=k
+    art=[*BOT,'..b...b..' if int(t*14)%2 else '.b.....b.']
+    for dy,row in enumerate(art):
+        for dx,k in enumerate(row):
+            if k in PALETTE:put(bot+dx,bot_y+dy,k)
+    for i in range(4):put(max(1,runner-2-i*3),24-i//2,'b')
+    if caught or strike:
+        a=(runner+13,13+yoff); b=(bot+3,bot_y)
+        points=[a,(round(a[0]+(b[0]-a[0])*.38),8),(b[0]-2,8),b]
+        for (x,y),(xx,yy) in zip(points,points[1:]):
+            n=max(abs(xx-x),abs(yy-y),1)*2
+            for i in range(n+1):put(round(x+(xx-x)*i/n),round(y+(yy-y)*i/n),'w')
+        for dx,dy in ((0,-3),(-2,-1),(2,-2),(4,1),(3,-4)):
+            put(bot+3+dx,bot_y+dy,'l')
+    kept={(x,y):k for (x,y),k in pixels.items() if 0<=x<SCENE_W and 0<=y<SCENE_H}
+    return {(SCENE_W-1-x,y):k for (x,y),k in kept.items()} if facing<0 else kept
+
+def runs(pixels, width=WIDTH, height=HEIGHT):
     out=[]
-    for y in range(HEIGHT):
+    for y in range(height):
         x=0
-        while x<WIDTH:
+        while x<width:
             k=pixels.get((x,y))
             if k is None: x+=1; continue
             start=x
-            while x<WIDTH and pixels.get((x,y))==k: x+=1
+            while x<width and pixels.get((x,y))==k: x+=1
             out.append((start*PIXEL,y*PIXEL,(x-start)*PIXEL,PIXEL,k))
     return out
 
@@ -174,9 +205,64 @@ class Desktop:
         if rects:self.x.XFree(C.cast(rects,C.c_void_p))
         return n.value
 
+class WinDesktop:
+    """Win32 knows the foreground window, position and a click-through layer."""
+    def __init__(self):
+        from ctypes import wintypes as W
+        self.W=W
+        self.u=C.WinDLL("user32",use_last_error=True)
+        for name,result,args in [
+            ("GetForegroundWindow",W.HWND,[]),("GetAncestor",W.HWND,[W.HWND,W.UINT]),
+            ("GetWindowTextW",C.c_int,[W.HWND,W.LPWSTR,C.c_int]),
+            ("GetClassNameW",C.c_int,[W.HWND,W.LPWSTR,C.c_int]),
+            ("GetWindowRect",W.BOOL,[W.HWND,C.POINTER(W.RECT)]),
+            ("IsIconic",W.BOOL,[W.HWND]),("IsWindowVisible",W.BOOL,[W.HWND]),
+            ("GetCursorPos",W.BOOL,[C.POINTER(W.POINT)]),
+            ("SetWindowPos",W.BOOL,[W.HWND,W.HWND,C.c_int,C.c_int,C.c_int,C.c_int,W.UINT])
+        ]:
+            f=getattr(self.u,name);f.restype=result;f.argtypes=args
+        self.get_style=getattr(self.u,"GetWindowLongPtrW",None) or self.u.GetWindowLongW
+        self.set_style=getattr(self.u,"SetWindowLongPtrW",None) or self.u.SetWindowLongW
+        self.get_style.restype=C.c_ssize_t;self.get_style.argtypes=[W.HWND,C.c_int]
+        self.set_style.restype=C.c_ssize_t;self.set_style.argtypes=[W.HWND,C.c_int,C.c_ssize_t]
+        self.primed=set()
+    def close(self): pass
+    def active(self): return self.u.GetForegroundWindow()
+    def agent_window(self):
+        w=self.active()
+        for f in (self.u.GetWindowTextW,self.u.GetClassNameW):
+            buf=C.create_unicode_buffer(256)
+            if w and f(w,buf,len(buf)) and AGENT.search(buf.value):return w
+        return None
+    def geometry(self,w):
+        r=self.W.RECT()
+        if not w or self.u.IsIconic(w) or not self.u.IsWindowVisible(w) or not self.u.GetWindowRect(w,C.byref(r)):return None
+        return r.left,r.top,r.right-r.left,r.bottom-r.top
+    def parent(self,win):
+        hwnd=self.u.GetAncestor(win,2)
+        return hwnd if hwnd and hwnd!=win else None
+    def pointer(self):
+        p=self.W.POINT()
+        return (p.x,p.y) if self.u.GetCursorPos(C.byref(p)) else None
+    def shape(self,wins,cells):
+        # Tk's transparent color handles pixels; pass-through and NOACTIVATE are
+        # only set on our own toplevel, never on a target window.
+        for w in wins:
+            if w in self.primed: continue
+            flags=self.get_style(w,-20)
+            C.set_last_error(0)
+            res=self.set_style(w,-20,flags|0x80000|0x20|0x08000000|0x80)
+            if res==0 and C.get_last_error():raise RuntimeError("Не удалось включить сквозные клики Win32.")
+            self.u.SetWindowPos(w,self.W.HWND(-1),0,0,0,0,0x0001|0x0002|0x0010|0x0020)
+            self.primed.add(w)
+    def is_clickthrough(self,w):
+        return (self.get_style(w,-20)&0x80020)==0x80020
+
+
 class Mascot:
     def __init__(self,tk, desktop, no_panel=False):
         self.tk,self.desktop=tk,desktop
+        self.windows=isinstance(desktop,WinDesktop)
         self.root=tk.Tk();self.root.title("Rage Coding · xQc Desktop")
         self.root.configure(bg="#21192f",padx=14,pady=12); self.root.resizable(False,False)
         self.root.protocol("WM_DELETE_WINDOW",self.close)
@@ -191,7 +277,7 @@ class Mascot:
         buttons=tk.Frame(self.root,bg="#21192f"); buttons.pack(fill="x",pady=(8,0))
         self.pause_button=tk.Button(buttons,text="Спрятать",command=self.pause); self.pause_button.pack(side="left")
         tk.Button(buttons,text="Выбрать окно (3 с)",command=self.capture).pack(side="left",padx=5)
-        tk.Button(buttons,text="Пробный щелчок",command=self.trigger).pack(side="left")
+        tk.Button(buttons,text="Начать погоню",command=self.start_chase).pack(side="left")
         tk.Button(buttons,text="Выход",command=self.close).pack(side="left",padx=(5,0))
         extra=tk.Frame(self.root,bg="#21192f");extra.pack(fill="x",pady=(4,0))
         for name,value in (("Искать окно агента","auto"),("За курсором","cursor")):
@@ -202,18 +288,20 @@ class Mascot:
         except tk.TclError:pass
         self.can=tk.Canvas(self.pop,width=WIDTH*PIXEL,height=HEIGHT*PIXEL,highlightthickness=0,bd=0,bg="#111111",takefocus=0)
         self.can.pack()
-        self.pop.geometry(f"{WIDTH*PIXEL}x{HEIGHT*PIXEL}+8+8")
+        self.pop.geometry(f"{SCENE_W*PIXEL}x{SCENE_H*PIXEL}+8+8")
         self.root.update_idletasks()
         self.pop.deiconify()
         # Realize and immediately clip the toplevel on the same display.
         self.root.update_idletasks()
         win=self.pop.winfo_id()
         parent=desktop.parent(win)
-        self.wins=[win, parent] if parent and (desktop.geometry(parent) or (0,0,0,0))[2:]==(WIDTH*PIXEL,HEIGHT*PIXEL) else [win]
+        self.wins=[parent or win] if self.windows else ([win,parent] if parent and
+            (desktop.geometry(parent) or (0,0,0,0))[2:]==(SCENE_W*PIXEL,SCENE_H*PIXEL) else [win])
         self.enabled=True; self.dead=False; self.lock=None;self.target=None;self.rect=None
         self.x,self.y=-1.,-1.
         self.last=0;self.aim_time=0;self.facing=1;self.hop_until=0
-        self.next_crack=time.monotonic()+random.uniform(4,9);self.last_frame=None
+        self.next_crack=time.monotonic()+random.uniform(8,15);self.last_frame=None
+        self.chase_start=None;self.chase_dir=1;self.next_chase=time.monotonic()+random.uniform(4,8)
         self.timer=None;self.capture_timer=None;self.start_time=time.monotonic()
         desktop.shape(self.wins,runs(draw_cells(0,False,1,0,False)))
         if no_panel:self.root.iconify()
@@ -232,6 +320,11 @@ class Mascot:
         else:
             self.lock=win;self.mode.set("auto");self.hint.set("Окно закреплено. Режим «За курсором» сбрасывает выбор.")
         self.aim_time=0
+    def start_chase(self):
+        if not self.enabled:self.pause()
+        self.chase_start=time.monotonic()
+        self.chase_dir=self.facing
+        self.next_chase=self.chase_start+CHASE_TIME+random.uniform(13,25)
     def trigger(self):
         self.hop_until=time.monotonic()+.72
         self.next_crack=self.hop_until+random.uniform(6,12)
@@ -259,8 +352,8 @@ class Mascot:
                 self.aim_time=now+.34
                 self.target=(self.lock or self.desktop.agent_window()) if self.mode.get()=="auto" else None
                 self.rect=self.desktop.geometry(self.target)
-                self.target_status.set("За окном агента (X11/XWayland)" if self.rect else
-                    "За курсором · окно агента не видно из X11" if self.mode.get()=="auto" else "За курсором")
+                self.target_status.set("Возле окна агента" if self.rect else
+                    "За курсором" if self.mode.get()=="cursor" else "За курсором · окно агента не обнаружено")
             screenw,screenh=self.root.winfo_screenwidth(),self.root.winfo_screenheight()
             p=self.desktop.pointer() or (screenw//2,screenh//2)
             if self.rect:
@@ -269,19 +362,26 @@ class Mascot:
                 u=(math.sin((now-self.start_time)*.63)+1)*.5
                 goal=(ax+margin+u*max(30,w-2*margin-105),ay+h-130+math.sin(now*.55)*24)
             else:
-                goal=(p[0]+(34 if p[0]<screenw*.67 else -120),p[1]+28)
-            gx=clamp(goal[0],4,screenw-WIDTH*PIXEL-4)
-            gy=clamp(goal[1],4,screenh-HEIGHT*PIXEL-42)
+                goal=(p[0]+(34 if p[0]<screenw*.67 else -145),p[1]+28)
+            gx=clamp(goal[0],4,screenw-SCENE_W*PIXEL-4)
+            gy=clamp(goal[1],4,screenh-SCENE_H*PIXEL-42)
             if self.x<0:self.x,self.y=gx,gy
             dx,dy=gx-self.x,gy-self.y
             dist=math.hypot(dx,dy)
             if abs(dx)>10:self.facing=1 if dx>0 else -1
             pace=min(dist,dt*(130+min(160,dist)))
             if dist>2:self.x+=dx/dist*pace;self.y+=dy/dist*pace
+            if self.chase_start is not None and now-self.chase_start>=CHASE_TIME:
+                self.chase_start=None
+            if self.chase_start is None and now>=self.next_chase:self.start_chase()
             if now>=self.next_crack:
                 self.hop_until=now+.72;self.next_crack=self.hop_until+random.uniform(6,12)
             strike=max(0,self.hop_until-now)
-            art=runs(draw_cells(now-self.start_time,dist>13,self.facing,strike,dist>110))
+            t=now-self.start_time
+            if self.chase_start is not None:
+                art=runs(chase_frame(t,(now-self.chase_start)/CHASE_TIME,self.chase_dir,False,True),SCENE_W,SCENE_H)
+            else:
+                art=runs(draw_cells(t,dist>13,self.facing,strike,dist>110))
             if art!=self.last_frame:
                 self.last_frame=art
                 self.can.delete("all")
@@ -302,7 +402,14 @@ def self_test():
         seg=runs(p);assert seg and len(seg)<200 and sum(w*h for _,_,w,h,_ in seg)==len(p)*PIXEL**2
         for x,y,w,h,_ in seg:assert 0<=x<x+w<=WIDTH*PIXEL and 0<=y<y+h<=HEIGHT*PIXEL
         count+=1
-    print(f"PASS: {count} pixel frames, mirrored shapes, target-name matching and mask bounds")
+    for i in range(101):
+        a,b=[chase_frame(i*.041,i/100,side,False,True) for side in (-1,1)]
+        assert all(0<=x<SCENE_W and 0<=y<SCENE_H for x,y in a)
+        assert a=={(SCENE_W-1-x,y):k for (x,y),k in b.items()}
+        assert len(a)>60 and any(k=="r" for k in a.values())
+        seg=runs(a,SCENE_W,SCENE_H)
+        assert sum(w*h for _,_,w,h,_ in seg)==len(a)*PIXEL**2
+    print(f"PASS: {count} mascot + 101 two-sprite chase frames, mirrors, target names and mask bounds")
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -313,7 +420,7 @@ def main():
     if args.self_test:self_test();return 0
     try:
         import tkinter as tk
-        desktop=Desktop()
+        desktop=WinDesktop() if sys.platform=="win32" else Desktop()
         app=Mascot(tk,desktop,args.minimize)
     except (ImportError,OSError,RuntimeError) as e:
         print("Не удалось запустить маскота:",e);return 2
@@ -322,15 +429,20 @@ def main():
     if args.gui_test:
         app.root.update()
         assert app.pop.winfo_viewable()
-        assert all(desktop.shape_counts(w,SHAPE_BOUNDING)>1 for w in app.wins)
-        assert all(desktop.shape_counts(w,SHAPE_INPUT)==0 for w in app.wins)
-        app.trigger()
+        if app.windows:
+            assert all(desktop.is_clickthrough(w) for w in app.wins)
+        else:
+            assert all(desktop.shape_counts(w,SHAPE_BOUNDING)>1 for w in app.wins)
+            assert all(desktop.shape_counts(w,SHAPE_INPUT)==0 for w in app.wins)
+        app.start_chase()
+        app.root.update()
+        assert app.chase_start is not None
         app.root.update()
         app.pause()
         assert not app.pop.winfo_viewable()
         app.pause()
         assert app.pop.winfo_viewable()
-        print("PASS: native visible sprite, transparent mask, click-through and hide/show",flush=True)
+        print("PASS: native visible sprite, transparent mask, click-through, chase and hide/show",flush=True)
         app.close()
     else:
         app.root.mainloop()
