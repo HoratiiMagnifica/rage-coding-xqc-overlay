@@ -1,0 +1,8 @@
+{
+  "uuid": "xqc-mascot@ragecoding.ru",
+  "name": "xQc Desktop Mascot",
+  "description": "A click-through pixel parody that follows the focused agent window. No input automation, network or screen capture.",
+  "shell-version": ["50"],
+  "version": 1,
+  "url": "https://github.com/HoratiiMagnifica/rage-coding-xqc-overlay"
+}
