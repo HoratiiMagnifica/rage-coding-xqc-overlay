@@ -1,0 +1,26 @@
+name: Windows native smoke
+on:
+  push:
+    branches: [main, windows-desktop-chase-v3-3]
+    paths:
+      - desktop_mascot_windows.py
+      - desktop_mascot_linux.py
+      - start-windows.cmd
+      - .github/workflows/windows-smoke.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run motion and transparency self-tests
+        shell: cmd
+        run: python desktop_mascot_windows.py --self-test
+      - name: Exercise local Win32 graphics calls
+        shell: cmd
+        run: python desktop_mascot_windows.py --native-smoke
